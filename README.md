@@ -10,13 +10,21 @@ Skills das Lojas MM para ferramentas de codificação: Claude Code, Codex, Curso
 
 ## Instalar
 
-O instalador `mm-skills` está em desenvolvimento. Enquanto isso, com Node instalado:
+Use o [mm-skills](https://github.com/lojasmm-pauloborszcz/mm-skills). Ele encontra suas ferramentas, instala as skills com as dependências e avisa quando há versão nova.
+
+Linux ou WSL:
 
 ```sh
-npx skills add lojasmm-pauloborszcz/ade
+curl -fsSL https://github.com/lojasmm-pauloborszcz/mm-skills/releases/latest/download/install.sh | sh
 ```
 
-Ao escolher `setup-lojasmm`, escolha também `deploy-local-lojasmm`. O `npx skills` não instala dependências sozinho.
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/lojasmm-pauloborszcz/mm-skills/releases/latest/download/install.ps1 | iex
+```
+
+Depois, abra um terminal novo e rode `mm-skills`. Windows e WSL são instalações separadas.
 
 ## Adicionar uma skill
 
