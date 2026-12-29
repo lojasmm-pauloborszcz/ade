@@ -1,0 +1,14 @@
+schema = 1
+sistemas = ["linux", "windows"]
+
+[[programas]]
+nome = "Git"
+comandos = ["git"]
+instalar.linux = "sudo apt install git"
+instalar.windows = "winget install Git.Git"
+
+[[programas]]
+nome = "Python 3"
+comandos = ["python3", "python", "py"]
+instalar.linux = "sudo apt install python3"
+instalar.windows = "winget install Python.Python.3.14"

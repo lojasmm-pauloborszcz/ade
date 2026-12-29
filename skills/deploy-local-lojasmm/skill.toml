@@ -1,0 +1,27 @@
+schema = 1
+sistemas = ["linux", "windows"]
+
+[[programas]]
+nome = "WSL"
+comandos = ["wsl"]
+instalar.windows = "wsl --install -d Ubuntu"
+
+[[programas]]
+nome = "Docker Engine"
+comandos = ["docker"]
+instalar.linux = "Use a skill setup-lojasmm"
+
+[[programas]]
+nome = "K3s"
+comandos = ["k3s"]
+instalar.linux = "Use a skill setup-lojasmm"
+
+[[programas]]
+nome = "Caddy"
+comandos = ["caddy"]
+instalar.linux = "Use a skill setup-lojasmm"
+
+[[programas]]
+nome = "mm-local"
+comandos = ["mm-local"]
+instalar.linux = "Use a skill setup-lojasmm"

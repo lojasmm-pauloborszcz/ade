@@ -1,0 +1,7 @@
+#!/bin/bash
+for i in {1..60}; do
+ curl --max-time 2 -fsS -o /dev/null http://127.0.0.1:3552 && break
+ sleep 1
+done
+/mnt/c/Windows/explorer.exe 'https://arcane.dev.lojasmm.com.br' >/dev/null 2>&1
+exec flock -n "$HOME/mm-local/arcane.lock" sleep infinity

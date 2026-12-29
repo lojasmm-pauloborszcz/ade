@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ambiente local Lojas MM"
+  short_description: "Configura WSL, Docker Engine, K3s, Arcane e Caddy"
+  default_prompt: "Use $setup-lojasmm para configurar e validar meu ambiente local Lojas MM."

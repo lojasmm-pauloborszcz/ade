@@ -1,0 +1,4 @@
+interface:
+  display_name: "Atualizar wiki do GitHub"
+  short_description: "Sincroniza a wiki do projeto com o código"
+  default_prompt: "Use $atualizar-wiki-github para atualizar a wiki do GitHub deste projeto."

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+import os,json,sys,subprocess as sp,re,concurrent.futures as cf
+from pathlib import Path
+os.umask(0o077)
+home=Path.home()
+base=home/'mm-local'
+os.environ['KUBECONFIG']='/etc/rancher/k3s/k3s.yaml'
+os.environ.pop('DOCKER_CONTEXT',None)
+os.environ['DOCKER_HOST']='unix:///var/run/docker.sock'
+base.mkdir(exist_ok=True)
+extra=base/'catalog.txt'
+catalog='\n'.join(line.strip() for line in extra.read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')) if extra.exists() else ''
+overrides=base/'overrides.json'
+settings=json.loads(overrides.read_text()) if overrides.exists() else {}
+projects={}
+targets={}
+for d,s,p,a,*target in map(str.split,catalog.strip().splitlines()):
+ if target:
+  if len(target)!=1 or not 1<=int(target[0])<=65535:raise SystemExit('Porta interna invalida')
+  targets[s]=int(target[0])
+ if not re.fullmatch('[a-z0-9][a-z0-9-]{0,58}[a-z0-9]|[a-z0-9]',s) or s in projects or s in ('arcane','projects','all') or not 0<=int(p)<=65535 or int(p)==3552 or (int(p) and any(v[1]==int(p) for v in projects.values())):raise SystemExit('Conflito no catalogo: '+s)
+ path=(home/'code'/d).resolve()
+ if not path.is_relative_to((home/'code').resolve()):raise SystemExit('Caminho fora de ~/code')
+ projects[s]=(path,int(p),a)
+def run(*args,**kw):return sp.run(args,check=True,text=True,**kw)
+def out(*args,**kw):return run(*args,stdout=sp.PIPE,**kw).stdout.strip()
+def clean(x):return re.sub('[^a-z0-9-]','-',x.lower())
+def protect(root,extra=()):
+ root=root.resolve()
+ if not (root/'.git').exists():return
+ def git(*args):return out('git','-C',str(root),*args)
+ if Path(git('rev-parse','--show-toplevel')).resolve()!=root:raise RuntimeError('Raiz Git inesperada')
+ paths=['.mm-local/','mm-local/','compose.mm-local.yaml','docker-compose.mm-local.yml','.env.mm-local','Caddyfile.mm-local',*extra]
+ for p in paths:
+  if not re.fullmatch(r'[a-zA-Z0-9_.][a-zA-Z0-9_./-]*',p) or '..' in p.split('/') or p.startswith('.git'):raise ValueError(p)
+ tracked=git('ls-files','--',*paths)
+ if tracked:raise RuntimeError('Arquivos locais no indice Git em '+str(root)+': '+tracked)
+ exclude=Path(git('rev-parse','--path-format=absolute','--git-path','info/exclude'))
+ exclude.parent.mkdir(parents=True,exist_ok=True)
+ old=exclude.read_bytes().splitlines() if exclude.exists() else []
+ missing=['/'+p for p in paths if ('/'+p).encode() not in old]
+ if missing:
+  with exclude.open('a') as f:f.write('\n# mm-local - somente nesta copia\n'+'\n'.join(missing)+'\n')
+ for p in paths:
+  run('git','-C',str(root),'check-ignore','-q','--',p+'probe' if p.endswith('/') else p)
+ print('Git OK',root)
+def project(slug):
+ path,port,app=projects[slug]
+ if action in ('install','config','kube','up'):
+  protect(path)
+  for dest in (base,home/'.config/systemd/user'):
+   if any((p/'.git').exists() for p in (dest.resolve(),*dest.resolve().parents)):
+    raise RuntimeError('Destino de deploy dentro de repositorio: '+str(dest))
+ folder=base/slug
+ folder.mkdir(exist_ok=True)
+ ns='mm-'+slug
+ comp=['docker','compose']
+ local=settings.get(slug,{})
+ if local.get('compose'):comp+=['-f',local['compose']]
+ cfg=json.loads(out(*comp,'config','--format','json',cwd=path))
+ sv=cfg['services']
+ if app not in sv:raise ValueError('Servico ausente: '+app)
+ if any(v.get('network_mode')=='host' for v in sv.values()):raise ValueError('Revise network_mode host')
+ docs=[dict(apiVersion='v1',kind='Namespace',metadata=dict(name=ns))]
+ forwards=[]
+ for service,v in sv.items():
+  name=clean(service)
+  if 'build' in v and 'image' not in v:v['image']=cfg['name']+'-'+service
+  ports=v.get('ports',[])
+  if service==app and port:
+   if slug in targets:
+    ports.sort(key=lambda p:int(p['target'])!=targets[slug])
+    if not ports or int(ports[0]['target'])!=targets[slug]:ports.insert(0,dict(target=targets[slug]))
+   if not ports:ports.append(dict(target=80))
+   ports[0]['published']=str(port)
+   v['ports']=ports
+   v.setdefault('environment',{})['APP_URL']='https://'+slug+'.dev.lojasmm.com.br'
+  for p in ports:
+   override=local.get('ports',{}).get(service+':'+str(p['target']))
+   if override is not None:
+    if service==app or not 1<=int(override)<=65535:raise ValueError('Porta auxiliar invalida')
+    p['published']=str(override)
+   p['host_ip']='127.0.0.1'
+   if service in ('frontend',app) and p.get('published'):forwards.append((name,str(p['published']),p['target']))
+  v.pop('container_name',None)
+  labels=dict(app=name)
+  meta=dict(name=name,namespace=ns)
+  env={k:str(val) for k,val in v.get('environment',{}).items() if val is not None}
+  c=dict(name=name,image=v['image'],imagePullPolicy='IfNotPresent')
+  if env:
+   docs.append(dict(apiVersion='v1',kind='Secret',metadata=meta,stringData=env))
+   c['envFrom']=[dict(secretRef=dict(name=name))]
+  for key,key2 in [('command','args'),('entrypoint','command'),('working_dir','workingDir')]:
+   if v.get(key):c[key2]=v[key]
+  vols=[]; mounts=[]
+  for i,m in enumerate(v.get('volumes',[])):
+   if m['type']=='bind':src=m['source']
+   elif m['type']=='volume':
+    vol=cfg.get('volumes',{}).get(m.get('source'),{}).get('name',ns+'-'+name+'-'+str(i))
+    src='/var/lib/docker/volumes/'+vol+'/_data'
+   else:raise ValueError(m['type'])
+   vols.append(dict(name='v'+str(i),hostPath=dict(path=src,type='DirectoryOrCreate' if m['type']=='volume' else '')))
+   mounts.append(dict(name='v'+str(i),mountPath=m['target'],readOnly=m.get('read_only',False)))
+  c['volumeMounts']=mounts
+  pod=dict(containers=[c],volumes=vols,automountServiceAccountToken=False,enableServiceLinks=False,hostAliases=[dict(ip=out('docker','network','inspect','bridge','-f','{{(index .IPAM.Config 0).Gateway}}'),hostnames=['host.docker.internal'])])
+  docs.append(dict(apiVersion='apps/v1',kind='Deployment',metadata=meta,spec=dict(replicas=0,strategy=dict(type='Recreate'),selector=dict(matchLabels=labels),template=dict(metadata=dict(labels=labels),spec=pod))))
+  numbers={int(p['target']) for p in ports}|{int(str(x).split('/')[0]) for x in v.get('expose',[])}|set(local.get('service_ports',settings.get('_defaults',{}).get('service_ports',[])))
+  if not numbers:continue
+  docs.append(dict(apiVersion='v1',kind='Service',metadata=meta,spec=dict(selector=labels,ports=[dict(name='tcp-'+str(n),port=n,targetPort=n) for n in sorted(numbers)])))
+ (folder/'compose.json').write_text(json.dumps(cfg,indent=2).replace(chr(36),chr(36)*2))
+ (folder/'kube.json').write_text(json.dumps(dict(apiVersion='v1',kind='List',items=docs),indent=2))
+ arc=base/'projects'/slug
+ arc.mkdir(parents=True,exist_ok=True)
+ (arc/'compose.yaml').write_text((folder/'compose.json').read_text())
+ return folder,ns,forwards
+
+def execute(slug):
+ folder,ns,fw=project(slug)
+ comp=['docker','compose','-f',str(folder/'compose.json')]
+ k=['k3s','kubectl','-n',ns]
+ manifest=str(folder/'kube.json')
+ unitdir=home/'.config/systemd/user'
+ unitdir.mkdir(parents=True,exist_ok=True)
+ units=[]
+ for name,p,t in fw:
+  unit=f'{ns}-{name}-{p}.service'
+  units.append(unit)
+  (unitdir/unit).write_text(f"""[Unit]
+Description=Caddy {slug} {p}
+[Service]
+ExecStart=/usr/local/bin/k3s kubectl -n {ns} port-forward --address=127.0.0.1 deployment/{name} {p}:{t}
+Restart=always
+RestartSec=8
+[Install]
+WantedBy=default.target
+""")
+ if action=='config':
+  run(*comp,'config','-q')
+ elif action=='install':
+  if out(*k,'get','pods','-o','name'):raise RuntimeError('Projeto ativo')
+  run('k3s','kubectl','apply','--server-side','-f',manifest,stdout=sp.DEVNULL)
+ elif action=='down':
+  run(*comp,'down')
+ elif action=='stop':
+  if units:run('systemctl','--user','disable','--now',*units)
+  run(*k,'scale','deployment','--all','--replicas=0')
+ elif action=='up':
+  if out(*k,'get','pods','-o','name'):raise SystemExit('Pare o Kubernetes deste projeto antes.')
+  run(*comp,'up','-d','--build')
+ elif action=='kube':
+  if out(*comp,'ps','-q'):raise SystemExit('Pare o Compose deste projeto antes.')
+  run(*comp,'build')
+  for vol in json.loads((folder/'compose.json').read_text()).get('volumes',{}).values():
+   run('docker','volume','create',vol['name'])
+  active=json.loads(Path(manifest).read_text())
+  for obj in active['items']:
+   if obj['kind']=='Deployment':obj['spec'].pop('replicas',None)
+  run('k3s','kubectl','apply','--server-side','-f','-',input=json.dumps(active))
+  run(*k,'scale','deployment','--all','--replicas=1')
+  for name,p,t in fw:
+   run(*k,'rollout','status','deployment/'+name,'--timeout=300s')
+  if units:
+   run('systemctl','--user','daemon-reload')
+   run('systemctl','--user','enable','--now',*units)
+ else:raise SystemExit('mm-local config|install|up|down|kube|stop slug')
+ print(slug,'OK',flush=True)
+action=sys.argv[1] if len(sys.argv)>1 else 'list'
+if action=='list':print(catalog or 'Nenhum projeto cadastrado.')
+elif action=='git-guard' and len(sys.argv)>=3:
+ root=Path(sys.argv[2]).resolve()
+ if not (root/'.git').exists():raise SystemExit('Informe a raiz do repositorio')
+ protect(root,sys.argv[3:])
+elif action=='slug' and len(sys.argv)==3:
+ import unicodedata
+ value=unicodedata.normalize('NFKD',sys.argv[2]).encode('ascii','ignore').decode().lower()
+ slug=re.sub('[^a-z0-9]+','-',value).strip('-')[:60].rstrip('-')
+ if not slug or slug in ('arcane','projects','all'):raise SystemExit('Selecione um nome DNS valido e disponivel')
+ print(slug)
+elif len(sys.argv)!=3 or action not in ('config','install','up','down','kube','stop'):
+ raise SystemExit('mm-local list | slug APP_NAME | config|install|up|down|kube|stop SLUG')
+elif sys.argv[2]=='all' and action in ('config','install'):
+ with cf.ThreadPoolExecutor(3) as pool:
+  jobs={s:pool.submit(execute,s) for s in projects if projects[s][0].is_dir()}
+  for s,j in jobs.items():
+   if j.exception():print(s,type(j.exception()).__name__,str(j.exception())[:150])
+ if any(j.exception() for j in jobs.values()):sys.exit(1)
+elif sys.argv[2] not in projects:raise SystemExit('Projeto nao cadastrado. Consulte mm-local list.')
+else:execute(sys.argv[2])
+
